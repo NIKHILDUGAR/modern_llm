@@ -6,6 +6,14 @@ Generates a markdown report with:
 - Evaluation metrics table
 - Sample generations
 - GSM8K examples with verifier scores
+
+REVIEW FIX: this module previously failed to import at all — the `else:`
+branch of the output-path selection in `generate_report` had an empty body
+followed by non-indented statements, which raised an IndentationError at
+import time (also documented in HyperReadme.md: "report.py: currently has a
+parse error around line 79 and should be fixed before importing directly").
+The `else:` body is now correctly indented so `generate_report` can run with
+or without an explicit `output_dir`.
 """
 
 from __future__ import annotations
@@ -72,13 +80,19 @@ def generate_report(
         output_dir: Directory for report (default: report/).
         output_path: Explicit report path (overrides output_dir).
     """
+    # FIX (review): the body of this `else:` branch was not indented, which is
+    # an IndentationError at module import time — `from modern_llm.report import
+    # ...` crashed before doing any work (HyperReadme.md documents exactly
+    # this parse error). The two statements below now belong to the `else:`
+    # block so the default `report/` output directory logic actually runs when
+    # no explicit `output_path` is supplied.
     if output_path:
         report_path = output_path
         report_path.parent.mkdir(parents=True, exist_ok=True)
     else:
-    output_dir = output_dir or Path("report")
-    output_dir.mkdir(parents=True, exist_ok=True)
-    report_path = output_dir / f"{config.run_name}_report.md"
+        output_dir = output_dir or Path("report")
+        output_dir.mkdir(parents=True, exist_ok=True)
+        report_path = output_dir / f"{config.run_name}_report.md"
 
     # Load evaluation results if available
     eval_results = None
@@ -246,8 +260,6 @@ def generate_report(
     with open(report_path, "w") as f:
         f.write("\n".join(lines))
 
+    # Print statements are kept intentionally (runtime observability).
     print(f"Report saved to: {report_path}")
     return report_path
-
-
-

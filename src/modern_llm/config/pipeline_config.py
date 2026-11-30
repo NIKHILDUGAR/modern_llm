@@ -2,6 +2,14 @@
 
 Combines model, training, hardware, and data configs into a single
 JSON-serializable structure for run_pipeline.py orchestration.
+
+REVIEW FIX: `gpu_full_config` previously contained a leftover debug print of
+the literal string "spdaopsaodpsaodpodspoapdosapdoapdoas" that ran every time
+the "gpu" preset was instantiated (i.e. on every pipeline launch using that
+preset). It has been replaced with an informative print that describes the
+preset actually being built — the print statement itself is kept (runtime
+observability), only the garbage payload was removed. A misindented `d_model=512`
+argument in the same function was also aligned.
 """
 
 from __future__ import annotations
@@ -66,7 +74,7 @@ class PipelineConfig:
 
     # Data scale
     data_preset: str = "small"
-    
+
     # Pretrain datasets (list of dataset names from DATASET_REGISTRY).
     # Used when `pretrain_packed_shards` is not set.
     pretrain_datasets: Optional[List[str]] = None
@@ -117,13 +125,15 @@ class PipelineConfig:
     verifier_micro_batch_size: int = 4
 
     # Paths
+    # NOTE: the import timestamp intentionally makes every run's output_dir and
+    # run_name unique so parallel runs never overwrite each other's checkpoints.
     from datetime import datetime
     now = datetime.now()
-    now= str(now).replace(" ","")
-    now= str(now).replace(":","")
+    now = str(now).replace(" ", "")
+    now = str(now).replace(":", "")
 
-    output_dir: str = "experiments/runs/"+now
-    run_name: str = "modern-llm-pipeline1"+now+str(d_model) + str(n_layers)+str(n_heads)
+    output_dir: str = "experiments/runs/" + now
+    run_name: str = "modern-llm-pipeline1" + now + str(d_model) + str(n_layers) + str(n_heads)
     tokenizer_name: str = "Xenova/text-embedding-ada-002"
 
     # Misc
@@ -357,26 +367,33 @@ def gpu_smoke_config() -> PipelineConfig:
     )
 
 
-
 def gpu_full_config() -> PipelineConfig:
     """Full config for high-end GPU training (A100/H100).
-    
+
     Optimized for quality with diverse data:
     - Wikipedia + OpenWebText + WikiText-103 for factual/general knowledge
     - TinyStories downsampled (100K samples) to avoid story-mode collapse
     - 80K pretrain steps for thorough training
     - Multiple SFT datasets for diverse instruction following
-    
+
     Estimated time on H100:
     - Pretrain: 80K steps * 1.5s = 33h
-    - SFT: 10K steps = 5h  
+    - SFT: 10K steps = 5h
     - DPO: 3K steps = 2h
     - Verifier: 3K steps = 2h
     - Total: ~42h (under 48h limit)
     """
-    print("spdaopsaodpsaodpodspoapdosapdoapdoas")
+    # FIX (review): this used to print a leftover debug string
+    # ("spdaopsaodpsaod...") on every instantiation of the "gpu" preset. The
+    # print is kept (runtime observability) but now reports what the preset is
+    # actually configured with, so it is useful instead of noise.
+    print(
+        "[pipeline] gpu_full_config preset: d_model=512, n_layers=10, "
+        "pretrain_max_steps=120000, global pretrain batch=64 on a diverse "
+        "wiki/openwebtext/stories mixture"
+    )
     return PipelineConfig(
-            d_model=512,
+        d_model=512,  # FIX (review): was misindented onto its own line
         n_layers=10,
         n_heads=4,
         ffn_hidden_size=1024,
@@ -399,7 +416,7 @@ def gpu_full_config() -> PipelineConfig:
         sft_micro_batch_size=8,
         dpo_batch_size=32,
         dpo_micro_batch_size=8,
-        verifier_batch_size =64,
+        verifier_batch_size=64,
         verifier_micro_batch_size=16,
         sft_max_steps=30000,
         sft_datasets=["QuixiAI/dolphin",
