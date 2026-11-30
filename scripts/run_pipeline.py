@@ -464,12 +464,23 @@ Stages:
         print(f"Using config preset: {args.config}")
         config = get_pipeline_preset(args.config)
     # Apply overrides
-    from datetime import datetime
+    # FIX (path-unsafe run names): the code below used to do
+    #   config.run_name = args.run_name + str(now)
+    # with `now` being a raw `datetime.now()` string such as
+    # "2026-11-30 12:34:56.789012". That string contains SPACES and COLONS,
+    # both of which then leaked into checkpoint / output directory names
+    # (e.g. "experiments/runs/myrun2026-11-30 12:34:56.789012/...").
+    # Spaces break shell commands and downstream scripts that do not quote
+    # paths, and colons are illegal on Windows / NFS mounts and confuse
+    # tensorboard/wandb run parsers. We now format the timestamp as
+    # YYYYmmdd_HHMMSS (alnum + underscore only) before appending it.
+    # The redundant local `from datetime import datetime` was also removed:
+    # datetime is already imported at module top level, and re-importing it
+    # inside main() shadowed the module-level name (ruff F811) for no benefit.
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
-# Get current time
-    now = datetime.now()
     if args.run_name:
-        config.run_name = args.run_name+str(now)
+        config.run_name = args.run_name + "_" + stamp
     if args.max_steps:
         config.pretrain_max_steps = args.max_steps
         config.sft_max_steps = min(args.max_steps, config.sft_max_steps)
