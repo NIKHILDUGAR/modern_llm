@@ -1,12 +1,21 @@
 """Direct Preference Optimization stage (Rafailov et al., 2023).
 
 Takes an SFT checkpoint and further aligns it using pairwise preference data.
-The model learns to prefer chosen responses over rejected ones.
+The DPO objective compares the policy's log-prob margins against a frozen
+reference policy (the initial SFT model):
+
+    L = -log σ(β · ((log πθ(y⁺) - log πθ(y⁻))
+                    - (log π_ref(y⁺) - log π_ref(y⁻))))
+
+The reference model is a deep copy of the SFT checkpoint held in eval mode
+with gradients disabled. Without it the loss degenerates into unbounded
+log-prob boosting with no KL anchor back to the SFT policy.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -184,39 +193,46 @@ def collate_preference_batch(batch: list[dict]) -> dict:
     }
 
 
+def sequence_logprobs_from_logits(
+    logits: Tensor,
+    input_ids: Tensor,
+    attention_mask: Tensor,
+) -> Tensor:
+    """Sum per-token log-probs of `input_ids` under `logits`.
+
+    Pre: logits (B, L, V); input_ids/attention_mask (B, L).
+    Post: returns (B,) summed sequence log-probabilities.
+    Gradient flows through `logits`, so the policy branch keeps gradients
+    while the reference branch can wrap this in `torch.no_grad()`.
+    """
+    # Shift for causal LM: predict next token. Cast to fp32 for the softmax
+    # so bf16 autocast does not lose precision in the log-partition.
+    shift_logits = logits[:, :-1, :].float()
+    shift_labels = input_ids[:, 1:]
+    shift_mask = attention_mask[:, 1:].float()
+
+    log_probs = torch.log_softmax(shift_logits, dim=-1)
+    token_log_probs = torch.gather(
+        log_probs, dim=-1, index=shift_labels.unsqueeze(-1)
+    ).squeeze(-1)
+    token_log_probs = token_log_probs * shift_mask
+    return token_log_probs.sum(dim=-1)
+
+
 def compute_sequence_logprobs(
     model: nn.Module,
     input_ids: Tensor,
     attention_mask: Tensor,
 ) -> Tensor:
-    """Compute log probabilities for each sequence.
+    """Compute log probabilities for each sequence (no gradients).
 
     Pre: input_ids and attention_mask are (B, L) tensors.
     Post: Returns (B,) tensor of summed log probabilities.
     """
     with torch.no_grad():
         outputs = model(input_ids=input_ids, attention_mask=attention_mask)
-
     logits = outputs["logits"] if isinstance(outputs, dict) else outputs
-
-    # Shift for causal LM: predict next token
-    shift_logits = logits[:, :-1, :].contiguous()
-    shift_labels = input_ids[:, 1:].contiguous()
-    shift_mask = attention_mask[:, 1:].contiguous()
-
-    # Compute log probabilities
-    log_probs = torch.log_softmax(shift_logits, dim=-1)
-
-    # Gather log probs for actual tokens
-    token_log_probs = torch.gather(
-        log_probs, dim=-1, index=shift_labels.unsqueeze(-1)
-    ).squeeze(-1)
-
-    # Mask padding and sum
-    token_log_probs = token_log_probs * shift_mask.float()
-    sequence_log_probs = token_log_probs.sum(dim=-1)
-
-    return sequence_log_probs
+    return sequence_logprobs_from_logits(logits, input_ids, attention_mask)
 
 
 class DPOTrainer:
@@ -231,6 +247,7 @@ class DPOTrainer:
         dpo_config: DPOConfig,
         eval_dataloader: Optional[DataLoader] = None,
         lr_scheduler: Optional[torch.optim.lr_scheduler._LRScheduler] = None,
+        reference_model: Optional[nn.Module] = None,
     ):
         # Bring up DDP first so device + seed are correct.
         init_distributed()
@@ -246,6 +263,18 @@ class DPOTrainer:
 
         self.device = get_device()
         model.to(self.device)
+
+        # Frozen reference policy for the DPO objective (Rafailov et al.,
+        # 2023). By default it is a deep copy of the initial (SFT) policy.
+        # It never receives gradients or optimizer updates.
+        if reference_model is None:
+            reference_model = copy.deepcopy(unwrap_model(model))
+        self.ref_model = reference_model
+        self.ref_model.to(self.device)
+        self.ref_model.eval()
+        for param in self.ref_model.parameters():
+            param.requires_grad_(False)
+
         # NOTE: wrap_ddp returns the bare model when WORLD_SIZE<=1.
         self.model = wrap_ddp(model)
 
@@ -322,44 +351,47 @@ class DPOTrainer:
             set_quantization_step(unwrap_model(self.model), self.global_step)
         batch = self._move_to_device(batch)
 
+        # Score chosen and rejected branches in a single concatenated forward
+        # so both policy log-prob terms carry gradients, as in the DPO paper.
+        policy_input_ids = torch.cat(
+            [batch["chosen_input_ids"], batch["rejected_input_ids"]], dim=0
+        )
+        policy_attention_mask = torch.cat(
+            [batch["chosen_attention_mask"], batch["rejected_attention_mask"]], dim=0
+        )
+
         autocast_dtype = torch.bfloat16 if self.config.mixed_precision == "bf16" else torch.float16
         with autocast(device_type="cuda", dtype=autocast_dtype, enabled=self.use_amp):
-            # The rejected branch is only needed as the comparison baseline;
-            # the chosen branch is recomputed below with gradients.
-            self.model.eval()  # No dropout for log prob computation
+            # Frozen reference log-probs (no gradients, no dropout).
             with torch.no_grad():
-                rejected_logprobs = compute_sequence_logprobs(
-                    self.model,
-                    batch["rejected_input_ids"],
-                    batch["rejected_attention_mask"],
+                ref_outputs = self.ref_model(
+                    input_ids=policy_input_ids,
+                    attention_mask=policy_attention_mask,
                 )
+                ref_logits = ref_outputs["logits"] if isinstance(ref_outputs, dict) else ref_outputs
+                ref_logprobs = sequence_logprobs_from_logits(
+                    ref_logits, policy_input_ids, policy_attention_mask
+                )
+            ref_chosen_logprobs, ref_rejected_logprobs = ref_logprobs.chunk(2, dim=0)
 
-            self.model.train()
-
-            # Recompute with gradients for the chosen path
+            # Policy log-probs for BOTH branches, with gradients.
             outputs = self.model(
-                input_ids=batch["chosen_input_ids"],
-                attention_mask=batch["chosen_attention_mask"],
+                input_ids=policy_input_ids,
+                attention_mask=policy_attention_mask,
             )
             logits = outputs["logits"] if isinstance(outputs, dict) else outputs
+            policy_logprobs = sequence_logprobs_from_logits(
+                logits, policy_input_ids, policy_attention_mask
+            )
+            chosen_logprobs, rejected_logprobs = policy_logprobs.chunk(2, dim=0)
 
-            # Compute chosen log probs with gradients
-            shift_logits = logits[:, :-1, :]
-            shift_labels = batch["chosen_input_ids"][:, 1:]
-            shift_mask = batch["chosen_attention_mask"][:, 1:]
-
-            log_probs = torch.log_softmax(shift_logits, dim=-1)
-            token_log_probs = torch.gather(
-                log_probs, dim=-1, index=shift_labels.unsqueeze(-1)
-            ).squeeze(-1)
-            token_log_probs = token_log_probs * shift_mask.float()
-            chosen_logprobs_grad = token_log_probs.sum(dim=-1)
-
-            # DPO loss
+            # Full DPO loss with the frozen-reference correction terms.
             raw_loss = dpo_loss(
-                chosen_logprobs_grad,
-                rejected_logprobs.detach(),
+                chosen_logprobs,
+                rejected_logprobs,
                 beta=self.dpo_config.beta,
+                reference_chosen_logprobs=ref_chosen_logprobs,
+                reference_rejected_logprobs=ref_rejected_logprobs,
             )
             loss = raw_loss / accumulation_steps
 
@@ -370,9 +402,13 @@ class DPOTrainer:
             loss.backward()
 
         with torch.no_grad():
-            batch_count = float(chosen_logprobs_grad.numel())
+            batch_count = float(chosen_logprobs.numel())
+            # Preference accuracy on implied rewards (policy margin vs ref margin).
             batch_correct = float(
-                (chosen_logprobs_grad.detach() > rejected_logprobs.detach())
+                (
+                    (chosen_logprobs.detach() - ref_chosen_logprobs.detach())
+                    > (rejected_logprobs.detach() - ref_rejected_logprobs.detach())
+                )
                 .float()
                 .sum()
                 .item()
