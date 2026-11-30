@@ -11,6 +11,26 @@
   each head's dimension to Q and K before the dot product, stabilising logits
   in bf16 at depth without changing the mathematical meaning of RoPE (RMSNorm
   is invariant to orthogonal rotations, so order w.r.t. RoPE is equivalent).
+
+REVIEW FIX (maths): this file contained three correctness bugs that are each
+explained inline at the changed site below:
+  1. `_get_rope_factors` produced a repeat-interleaved cos/sin layout for BOTH
+     pairing conventions. That layout is only correct for the "interleaved"
+     (GPT-J style) convention. For the default "half_split" convention the
+     cos/sin vectors must be `cat([freqs, freqs])` (LLaMA / GPT-NeoX style);
+     with the old layout the two rotated halves received *different* rotation
+     angles, so the transform was not even an orthogonal rotation and RoPE lost
+     its relative-position property.
+  2. When attention sinks were enabled, Q was rotated with a position offset
+     of `num_attention_sinks` but K was rotated starting at position 0, so the
+     same token sat at two different positions in Q vs K and every relative
+     distance was wrong. Q and K must share the same offset.
+  3. The SDPA / Flash-Attention path passed `attn_mask=None, is_causal=True`,
+     silently dropping the additive causal+padding bias built by
+     `ModernDecoderLM._build_attention_bias`. Padded key positions therefore
+     leaked into the softmax on every batched forward with padding. The mask
+     is now forwarded to SDPA (with `is_causal=False`, because the additive
+     mask already contains the causal term).
 """
 
 from __future__ import annotations
@@ -126,8 +146,24 @@ class MultiHeadAttention(nn.Module):
             k = self.k_norm(k)
 
         if self.config.use_rope:
-            q = self._apply_rope(q, seq_len, offset=self.config.num_attention_sinks if self.config.use_attention_sinks else 0)
-            k = self._apply_rope(k, seq_len)
+            # FIX (review): attention sinks occupy the first
+            # `num_attention_sinks` key slots, so real tokens start at position
+            # `num_attention_sinks` in the key axis. Q and K must be rotated
+            # with the SAME offset, otherwise token i sits at position
+            # (sinks + i) in Q but position i in K and the dot product encodes
+            # (i - j + sinks) instead of the pure relative distance (i - j).
+            # The old code applied the offset only to Q, silently corrupting
+            # every relative position whenever sinks were enabled.
+            rope_offset = (
+                self.config.num_attention_sinks
+                if self.config.use_attention_sinks
+                else 0
+            )
+            q = self._apply_rope(q, seq_len, offset=rope_offset)
+            # FIX (review): apply the identical offset to K (previously K was
+            # rotated with offset=0 — see comment above for why that breaks the
+            # relative-position property of RoPE).
+            k = self._apply_rope(k, seq_len, offset=rope_offset)
 
         if self.num_kv_heads != self.num_q_heads:
             repeat_factor = self.num_q_heads // self.num_kv_heads
@@ -142,6 +178,9 @@ class MultiHeadAttention(nn.Module):
             if self.k_norm is not None:
                 sink_k = self.k_norm(sink_k)
             if self.config.use_rope:
+                # Sinks themselves occupy key positions 0..num_sinks-1, which
+                # is exactly the gap the real tokens were shifted by above, so
+                # offset=0 here is correct and consistent with the Q/K offset.
                 sink_k = self._apply_rope(sink_k, self.config.num_attention_sinks, offset=0)
             if self.num_kv_heads != self.num_q_heads:
                 repeat_factor = self.num_q_heads // self.num_kv_heads
@@ -168,17 +207,35 @@ class MultiHeadAttention(nn.Module):
             and not self.config.use_attention_sinks
             and hasattr(F, "scaled_dot_product_attention")
         )
-        
+
         if use_sdpa:
             # SDPA expects (B, H, S, D) format - already in this format
             dropout_p = self.config.dropout if self.training else 0.0
-            context = F.scaled_dot_product_attention(
-                q, k, v,
-                attn_mask=None,  # Use is_causal instead for efficiency
-                dropout_p=dropout_p,
-                is_causal=True,
-                scale=self.scale,
-            )
+            if attention_mask is not None:
+                # FIX (review): forward the additive attention bias to SDPA.
+                # The old code computed the SDPA call with `attn_mask=None,
+                # is_causal=True` unconditionally, so the causal+padding bias
+                # produced by `ModernDecoderLM._build_attention_bias` was
+                # silently ignored and padded key positions contributed to the
+                # softmax. `is_causal=False` is used here because the additive
+                # mask already includes the causal upper-triangular term.
+                context = F.scaled_dot_product_attention(
+                    q, k, v,
+                    attn_mask=attention_mask,
+                    dropout_p=dropout_p,
+                    is_causal=False,
+                    scale=self.scale,
+                )
+            else:
+                # No explicit mask: the plain causal flag is both correct and
+                # the fastest path (it lets SDPA use its fused causal kernel).
+                context = F.scaled_dot_product_attention(
+                    q, k, v,
+                    attn_mask=None,
+                    dropout_p=dropout_p,
+                    is_causal=True,
+                    scale=self.scale,
+                )
             # Reshape from (B, H, S, D) to (B, S, d_model)
             context = context.transpose(1, 2).contiguous().view(batch_size, seq_len, self.config.d_model)
             return self.out_proj(context)
@@ -224,8 +281,29 @@ class MultiHeadAttention(nn.Module):
         )
         if self.config.rope_scaling:
             freqs = freqs * self.config.rope_scaling
-        cos = torch.cos(freqs).repeat_interleave(2, dim=-1).to(dtype=dtype)
-        sin = torch.sin(freqs).repeat_interleave(2, dim=-1).to(dtype=dtype)
+        # FIX (review): the cos/sin layout must match the rotation-pairing
+        # convention used by `_rotate_half`. Previously BOTH conventions used
+        # `repeat_interleave(2)`, which produces [θ0, θ0, θ1, θ1, ...].
+        #
+        # - "interleaved" (GPT-J style): `_rotate_half` pairs dimensions
+        #   (2i, 2i+1), and both members of a pair must share angle θ_i, i.e.
+        #   the layout [θ0, θ0, θ1, θ1, ...] — exactly `repeat_interleave(2)`.
+        # - "half_split" (LLaMA / GPT-NeoX style, the DEFAULT here):
+        #   `_rotate_half` pairs dimension i with dimension i + head_dim/2, so
+        #   the cos/sin vectors must be [θ0..θ_{d/2-1}, θ0..θ_{d/2-1}], i.e.
+        #   `cat([freqs, freqs])`. With the old repeat-interleaved layout the
+        #   two halves of a pair received angles θ_{i//2} and
+        #   θ_{(i+d/2)//2} ≠ θ_{i//2}, which is not a rotation at all: the
+        #   transform stopped being orthogonal and RoPE lost its
+        #   relative-position property (dot(q_i, k_j) no longer depends only
+        #   on i - j). This is the bug acknowledged by the "legacy
+        #   checkpoints" comment on `ModernLLMConfig.rope_pairing`.
+        if self.config.rope_pairing == "interleaved":
+            cos = torch.cos(freqs).repeat_interleave(2, dim=-1).to(dtype=dtype)
+            sin = torch.sin(freqs).repeat_interleave(2, dim=-1).to(dtype=dtype)
+        else:  # "half_split" (default)
+            cos = torch.cos(freqs).repeat(1, 2).to(dtype=dtype)
+            sin = torch.sin(freqs).repeat(1, 2).to(dtype=dtype)
         return cos, sin
 
     def _get_inv_freq(self, device: torch.device) -> Tensor:

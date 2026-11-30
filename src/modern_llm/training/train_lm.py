@@ -1,4 +1,11 @@
-"""Language modeling training entrypoint (causal LM on WikiText-2/TinyStories)."""
+"""Minimal training loop scaffold grounded in cross-entropy LM training (e.g., GPT family).
+
+DDP-aware: when WORLD_SIZE > 1, the model is wrapped in DistributedDataParallel
+and only rank 0 logs / saves checkpoints / runs the tqdm bar. When WORLD_SIZE
+is unset or 1 the trainer behaves exactly as the previous single-GPU loop.
+Checkpoints always store the unwrapped state_dict (no `module.` prefix), so
+they remain interchangeable between single-GPU and multi-GPU runs.
+"""
 
 from __future__ import annotations
 
@@ -9,6 +16,12 @@ from pathlib import Path
 from typing import Optional
 
 import torch
+# FIX (review): `import torch.nn as nn` previously appeared in the middle of
+# this file (between `generate_text` and `print_model_parameters`). Mid-file
+# imports are confusing, can be missed by linters, and hide the dependency for
+# readers, so the import was moved up into the normal import block. No
+# behaviour change — the symbols used (`print_model_parameters`) are unchanged.
+import torch.nn as nn
 from torch import Tensor
 from torch.utils.data import DataLoader
 from transformers import AutoTokenizer
@@ -108,16 +121,16 @@ def generate_text(
             attention_mask = torch.ones_like(input_ids, device=device)
 
     return tokenizer.decode(input_ids[0], skip_special_tokens=True)
-import torch.nn as nn
+
 
 def print_model_parameters(model: nn.Module):
     total_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    
+
     print(f"Total Parameters: {total_params:,}")
     print(f"Trainable Parameters: {trainable_params:,}")
     print(f"Percentage Trainable: {100 * trainable_params / total_params:.4f}%\n")
-    
+
     # Optional: Print trainable layers specifically
     print("Trainable Layers:")
     for name, param in model.named_parameters():
@@ -130,7 +143,7 @@ def run_training(
     model_config: ModernLLMConfig,
     train_config: TrainingConfig,
     dataset_names: Optional[list] = None,
-    tokenizer_name: str ="Xenova/text-embedding-ada-002",
+    tokenizer_name: str = "Xenova/text-embedding-ada-002",
     packed_shards_dir: Optional[str] = None,
     packed_eval_windows: int = 256,
 ) -> Path:
@@ -153,7 +166,7 @@ def run_training(
     # Default to WikiText-2 if no datasets specified
     if dataset_names is None:
         dataset_names = ["wikitext-2-raw-v1"]
-    
+
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token

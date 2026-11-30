@@ -5,6 +5,16 @@ and only rank 0 logs / saves checkpoints / runs the tqdm bar. When WORLD_SIZE
 is unset or 1 the trainer behaves exactly as the previous single-GPU loop.
 Checkpoints always store the unwrapped state_dict (no `module.` prefix), so
 they remain interchangeable between single-GPU and multi-GPU runs.
+
+REVIEW FIX (maths): `evaluate()` previously averaged *per-batch mean* losses,
+which is only equal to the true token-mean cross-entropy when every batch
+contains exactly the same number of scored target tokens. With padded batches
+(e.g. SFT/eval data padded to `max_length`, where labels of pad positions are
+-100) each batch mean weights its tokens differently and the resulting
+"perplexity" is a biased estimate. The eval loop now accumulates
+(sum of per-token CE, number of scored target tokens) so the reported loss and
+perplexity are exact token-weighted averages, in both single-process and DDP
+runs.
 """
 
 from __future__ import annotations
@@ -258,12 +268,43 @@ class Trainer:
 
     # ------------------------------------------------------------ evaluation
 
+    @staticmethod
+    def _count_scored_targets(batch: Dict[str, Tensor]) -> Optional[Tensor]:
+        """Number of target tokens the model's CE loss actually averages over.
+
+        FIX (review): needed so `evaluate()` can convert a per-batch mean loss
+        into an exact token-weighted sum. `ModernDecoderLM.forward` computes a
+        shifted cross-entropy over `labels[:, 1:]` with `ignore_index=-100`,
+        so the scored-token count for a batch is the number of non-ignored
+        entries in the *shifted* labels. When labels are absent we fall back to
+        the shifted attention mask (packed pretraining windows use
+        `labels == input_ids`, so both give the same count). Returns None only
+        when neither field is available, in which case the caller falls back to
+        the old per-batch-mean weighting.
+        """
+        labels = batch.get("labels")
+        if isinstance(labels, Tensor):
+            if labels.dim() == 2 and labels.size(1) > 1:
+                # The model shifts: logits[:, :-1] predict labels[:, 1:].
+                return (labels[:, 1:] != -100).sum().float()
+            return (labels != -100).sum().float()
+        attention_mask = batch.get("attention_mask")
+        if isinstance(attention_mask, Tensor) and attention_mask.dim() == 2 and attention_mask.size(1) > 1:
+            return attention_mask[:, 1:].sum().float()
+        return None
+
     def evaluate(self) -> Dict[str, float]:
         if not self.eval_dataloader:
             return {"loss": float("nan"), "perplexity": float("nan")}
         self.model.eval()
         # fp32 accumulators: bf16 underflows/overflows in reduction easily.
+        # FIX (review): `total_loss` now accumulates the per-batch loss weighted
+        # by the number of scored target tokens and `total_weight` accumulates
+        # those token counts, so avg_loss = sum(CE_i * n_i) / sum(n_i) is the
+        # exact token-mean cross-entropy. The old code divided by the batch
+        # count, which over-weights batches that contain many padding tokens.
         total_loss = torch.zeros(1, device=self.device, dtype=torch.float32)
+        total_weight = torch.zeros(1, device=self.device, dtype=torch.float32)
         total_batches = torch.zeros(1, device=self.device, dtype=torch.float32)
         skipped = 0
         with torch.no_grad():
@@ -273,19 +314,26 @@ class Trainer:
                 if not torch.isfinite(loss):
                     skipped += 1
                     continue
-                total_loss += loss
+                weight = self._count_scored_targets(batch)
+                if weight is None or float(weight.item()) <= 0.0:
+                    # Fallback: keep the previous per-batch-mean behaviour when
+                    # the scored-token count cannot be determined.
+                    weight = torch.ones(1, device=self.device, dtype=torch.float32)
+                total_loss += loss * weight
+                total_weight += weight
                 total_batches += 1
 
         # Reduce so all ranks see identical eval numbers.
         if is_distributed():
             torch.distributed.all_reduce(total_loss, op=torch.distributed.ReduceOp.SUM)
+            torch.distributed.all_reduce(total_weight, op=torch.distributed.ReduceOp.SUM)
             torch.distributed.all_reduce(total_batches, op=torch.distributed.ReduceOp.SUM)
             skipped_t = torch.tensor([skipped], device=self.device, dtype=torch.float32)
             torch.distributed.all_reduce(skipped_t, op=torch.distributed.ReduceOp.SUM)
             skipped = int(skipped_t.item())
 
         counted = float(total_batches.item())
-        if counted == 0.0:
+        if counted == 0.0 or float(total_weight.item()) <= 0.0:
             if is_main_process():
                 self.logger.warning("eval: every batch produced non-finite loss; skipped=%d", skipped)
             self.model.train()
@@ -294,7 +342,8 @@ class Trainer:
         if skipped > 0 and is_main_process():
             self.logger.warning("eval: skipped %d non-finite batch losses", skipped)
 
-        avg_loss = float((total_loss / total_batches).item())
+        # FIX (review): token-weighted mean CE — see comment above.
+        avg_loss = float((total_loss / total_weight).item())
         perplexity = math.exp(avg_loss) if avg_loss < 20 else float("inf")
         self.model.train()
         return {"loss": avg_loss, "perplexity": perplexity}
