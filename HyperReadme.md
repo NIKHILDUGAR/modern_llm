@@ -397,8 +397,10 @@ then tokenizes chosen/rejected pairs.
 ### Package Roots
 
 - `src/modern_llm/__init__.py`: package marker.
-- `src/modern_llm/report.py`: report-generation module, currently has a parse
-  error around line 79 and should be fixed before importing directly.
+- `src/modern_llm/report.py`: report-generation module (FIXED: the parse error
+  around line 79 — an unindented `else:` body in `generate_report` — has been
+  corrected, so the module now imports cleanly and `scripts/generate_report.py`
+  works).
 
 ### `src/modern_llm/alignment`
 
