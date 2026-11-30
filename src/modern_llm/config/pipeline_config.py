@@ -7,6 +7,7 @@ JSON-serializable structure for run_pipeline.py orchestration.
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, List, Optional
@@ -66,7 +67,7 @@ class PipelineConfig:
 
     # Data scale
     data_preset: str = "small"
-    
+
     # Pretrain datasets (list of dataset names from DATASET_REGISTRY).
     # Used when `pretrain_packed_shards` is not set.
     pretrain_datasets: Optional[List[str]] = None
@@ -116,15 +117,14 @@ class PipelineConfig:
     verifier_batch_size: int = 32
     verifier_micro_batch_size: int = 4
 
-    # Paths
-    from datetime import datetime
-    now = datetime.now()
-    now= str(now).replace(" ","")
-    now= str(now).replace(":","")
-
-    output_dir: str = "experiments/runs/"+now
-    run_name: str = "modern-llm-pipeline1"+now+str(d_model) + str(n_layers)+str(n_heads)
-    tokenizer_name: str = "Xenova/text-embedding-ada-002"
+    # Paths. Defaults are stamped per-instance in __post_init__ (timestamp +
+    # the actual architecture dims) so two PipelineConfigs created in the same
+    # process never collide, and run names reflect the real model shape.
+    output_dir: str = "experiments/runs"
+    run_name: str = "modern-llm-pipeline1"
+    # GPT-2 BPE tokenizer; matches the default vocab_size=50257. Override with
+    # a local tokenizer dir (e.g. "tokenizers/cl_small_bpe_16k") in JSON configs.
+    tokenizer_name: str = "gpt2"
 
     # Misc
     seed: int = 42
@@ -139,6 +139,17 @@ class PipelineConfig:
             self.quantization = QuantizationConfig.from_dict(self.quantization)
         if self.use_matformer and self.quantization is not None and self.quantization.enabled:
             raise ValueError("MatFormer is not compatible with quantization in this patch")
+        # Stamp default run name/output dir with instance-specific values.
+        # Explicitly provided names (e.g. from JSON configs or CLI overrides)
+        # are left untouched so resume flows keep working.
+        if self.run_name == "modern-llm-pipeline1":
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            self.run_name = (
+                f"{self.run_name}-{timestamp}"
+                f"-d{self.d_model}-l{self.n_layers}-h{self.n_heads}"
+            )
+        if self.output_dir == "experiments/runs":
+            self.output_dir = f"experiments/runs/{self.run_name}"
 
     def get_model_config(self) -> ModernLLMConfig:
         """Build ModernLLMConfig from pipeline settings."""
@@ -357,26 +368,24 @@ def gpu_smoke_config() -> PipelineConfig:
     )
 
 
-
 def gpu_full_config() -> PipelineConfig:
     """Full config for high-end GPU training (A100/H100).
-    
+
     Optimized for quality with diverse data:
     - Wikipedia + OpenWebText + WikiText-103 for factual/general knowledge
-    - TinyStories downsampled (100K samples) to avoid story-mode collapse
-    - 80K pretrain steps for thorough training
+    - TinyStories capped to 100K samples via the `name:count` dataset-spec
+      syntax to avoid story-mode collapse
+    - 120K pretrain steps for thorough training
     - Multiple SFT datasets for diverse instruction following
-    
+
     Estimated time on H100:
-    - Pretrain: 80K steps * 1.5s = 33h
-    - SFT: 10K steps = 5h  
-    - DPO: 3K steps = 2h
-    - Verifier: 3K steps = 2h
-    - Total: ~42h (under 48h limit)
+    - Pretrain: 120K steps * 1.5s = 50h
+    - SFT: 30K steps = 8h
+    - DPO: 1K steps = 1h
+    - Verifier: 1K steps = 1h
     """
-    print("spdaopsaodpsaodpodspoapdosapdoapdoas")
     return PipelineConfig(
-            d_model=512,
+        d_model=512,
         n_layers=10,
         n_heads=4,
         ffn_hidden_size=1024,
@@ -389,8 +398,8 @@ def gpu_full_config() -> PipelineConfig:
             "openwebtext",
             "wikipedia",
             "EleutherAI/fineweb-edu-dedup-10b",
-           # "HuggingFaceTB/smollm-corpus"
-            "roneneldan/TinyStories",  # Downsample to 100K
+            # "HuggingFaceTB/smollm-corpus",
+            "roneneldan/TinyStories:100000",  # Downsample to 100K
         ],
         pretrain_max_steps=120000,
         pretrain_batch_size=64,
@@ -399,17 +408,18 @@ def gpu_full_config() -> PipelineConfig:
         sft_micro_batch_size=8,
         dpo_batch_size=32,
         dpo_micro_batch_size=8,
-        verifier_batch_size =64,
+        verifier_batch_size=64,
         verifier_micro_batch_size=16,
         sft_max_steps=30000,
-        sft_datasets=["QuixiAI/dolphin",
+        sft_datasets=[
+            "QuixiAI/dolphin",
             "tatsu-lab/alpaca",
             "databricks/databricks-dolly-15k",
             "Open-Orca/OpenOrca",  # Sample 50K from larger dataset
         ],
         dpo_max_steps=1000,
         verifier_max_steps=1000,
-        eval_every=10000,  # Eval only 4 times during 80K pretrain (was 2000)
+        eval_every=10000,
         save_every=10000,
     )
 
