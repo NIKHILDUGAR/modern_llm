@@ -170,15 +170,34 @@ class MultiHeadAttention(nn.Module):
         )
         
         if use_sdpa:
-            # SDPA expects (B, H, S, D) format - already in this format
+            # SDPA expects (B, H, S, D) format - already in this format.
             dropout_p = self.config.dropout if self.training else 0.0
-            context = F.scaled_dot_product_attention(
-                q, k, v,
-                attn_mask=None,  # Use is_causal instead for efficiency
-                dropout_p=dropout_p,
-                is_causal=True,
-                scale=self.scale,
-            )
+            if attention_mask is not None:
+                if attention_mask.shape[-1] != key_length:
+                    raise ValueError(
+                        f"attention_mask length {attention_mask.shape[-1]} "
+                        f"does not match K length {key_length}"
+                    )
+                # The additive bias already encodes causality + padding
+                # (see ModernDecoderLM._build_attention_bias), so feed it
+                # directly instead of dropping it on the floor. Dropping it
+                # let real tokens attend to padding positions whenever
+                # attention sinks were disabled.
+                context = F.scaled_dot_product_attention(
+                    q, k, v,
+                    attn_mask=attention_mask,
+                    dropout_p=dropout_p,
+                    is_causal=False,
+                    scale=self.scale,
+                )
+            else:
+                context = F.scaled_dot_product_attention(
+                    q, k, v,
+                    attn_mask=None,  # Use is_causal instead for efficiency
+                    dropout_p=dropout_p,
+                    is_causal=True,
+                    scale=self.scale,
+                )
             # Reshape from (B, H, S, D) to (B, S, d_model)
             context = context.transpose(1, 2).contiguous().view(batch_size, seq_len, self.config.d_model)
             return self.out_proj(context)
@@ -224,8 +243,19 @@ class MultiHeadAttention(nn.Module):
         )
         if self.config.rope_scaling:
             freqs = freqs * self.config.rope_scaling
-        cos = torch.cos(freqs).repeat_interleave(2, dim=-1).to(dtype=dtype)
-        sin = torch.sin(freqs).repeat_interleave(2, dim=-1).to(dtype=dtype)
+        cos_f = torch.cos(freqs)
+        sin_f = torch.sin(freqs)
+        if self.config.rope_pairing == "half_split":
+            # _rotate_half pairs dim i with dim i + head_dim/2, so both halves
+            # of the head must share the same frequency: cos/sin laid out as
+            # [freq_0..freq_{d/2-1}, freq_0..freq_{d/2-1}].
+            cos = torch.cat([cos_f, cos_f], dim=-1).to(dtype=dtype)
+            sin = torch.cat([sin_f, sin_f], dim=-1).to(dtype=dtype)
+        else:
+            # "interleaved" pairing rotates adjacent dims (2i, 2i+1), which
+            # matches repeat-interleaved factors: [freq_0, freq_0, freq_1, ...].
+            cos = cos_f.repeat_interleave(2, dim=-1).to(dtype=dtype)
+            sin = sin_f.repeat_interleave(2, dim=-1).to(dtype=dtype)
         return cos, sin
 
     def _get_inv_freq(self, device: torch.device) -> Tensor:
