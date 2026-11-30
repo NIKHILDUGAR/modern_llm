@@ -113,13 +113,25 @@ class Source:
 
 # Target mix for the 75M v2 recipe. Keep these weights summing to 1.0 so the
 # startup log matches the intended token percentages exactly.
+#
+# FIX (mix-weight drift): the weights below had been hand-edited to
+# 0.65/0.20/0.05/0.05/0.02/0.03, which no longer matched the documented 75M v2
+# balance (0.55/0.20/0.07/0.10/0.05/0.03) that tests/test_pretrain_mix_weights.py
+# pins as a regression check. The test exists precisely to catch silent recipe
+# changes like this one: the pretrain mix determines the knowledge composition
+# of the trained model, so an undocumented drift makes runs non-reproducible
+# against the documented recipe and silently skews the data distribution
+# (+10pp fineweb-edu, -2pp openwebmath, -5pp wikipedia, -3pp stackexchange).
+# The weights are restored to the documented 75M v2 balance (sum = 1.0) so the
+# code, the startup log, and the regression test agree again. If a different
+# mix is wanted in the future, update BOTH this list and the test together.
 DEFAULT_SOURCES: List[Source] = [
-    Source("fineweb-edu",        "HuggingFaceFW/fineweb-edu",             "sample-350BT",   "train", "text",    0.65),
+    Source("fineweb-edu",        "HuggingFaceFW/fineweb-edu",             "sample-350BT",   "train", "text",    0.55),
     Source("dclm",               "mlfoundations/dclm-baseline-1.0",       None,             "train", "text",    0.2),
     #Source("stack-v1-smol",      "bigcode/the-stack-smol",                None,             "train", "content", 0.10, streaming=False),
-    Source("openwebmath",        "open-web-math/open-web-math",           None,             "train", "text",    0.05),
-    Source("wikipedia",          "wikimedia/wikipedia",                   "20231101.en",    "train", "text",    0.05, streaming=False),
-    Source("rp-stackexchange",   "togethercomputer/RedPajama-Data-1T",    None,             "train", "text",    0.02, rp_manifest="stackexchange"),
+    Source("openwebmath",        "open-web-math/open-web-math",           None,             "train", "text",    0.07),
+    Source("wikipedia",          "wikimedia/wikipedia",                   "20231101.en",    "train", "text",    0.10, streaming=False),
+    Source("rp-stackexchange",   "togethercomputer/RedPajama-Data-1T",    None,             "train", "text",    0.05, rp_manifest="stackexchange"),
     Source("rp-arxiv",           "togethercomputer/RedPajama-Data-1T",    None,             "train", "text",    0.03, rp_manifest="arxiv"),
 ]
 
@@ -344,7 +356,7 @@ def _validate_resume_index(index: dict, out_dir: Path, args, sources: List[Sourc
         if tokens != int(shard["tokens"]):
             raise RuntimeError(
                 f"Cannot resume {out_dir}: {path.name} has {tokens:,} tokens, "
-                f"index.json says {int(shard['tokens']):,}."
+                f"index.json says {int(shard['tokens']):,.}"
             )
 
 
@@ -704,7 +716,7 @@ def main() -> int:
         got = int(index["emitted_by_source"].get(k, 0))
         tgt = target_by_key[k]
         print(f"[tokenize]   {k:<20s} got={got:>14,} ({100*got/total:5.2f}%)  "
-              f"target={int(tgt):>14,} ({100*weight_by_key[k]:5.2f}%)"
+              f"target={int(tgt):>14,} ({100*weight_by_key[k]:5.2f}%))"
               + ("  EXHAUSTED" if k in exhausted else ""),
               flush=True)
     return 0
