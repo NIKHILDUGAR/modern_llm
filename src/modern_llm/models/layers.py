@@ -93,16 +93,43 @@ class SwiGLU(nn.Module):
         hidden_features: int,
         out_features: int | None = None,
         bias: bool = True,
+        activation_clamp: float | None = None,
     ) -> None:
         super().__init__()
         if in_features <= 0 or hidden_features <= 0:
             raise ValueError("in_features and hidden_features must be positive.")
+        # IMPROVEMENT (FFN activation clipping, Gemma 2 / Ripple): an optional
+        # hard clamp on the SwiGLU hidden activation (the `gated` tensor below).
+        # Gemma 2 caps intermediate activations to stop rare activation spikes
+        # from propagating through the residual stream in bf16; Ripple's model
+        # report lists "FFN activation clipping" as a stability technique. A
+        # clamp at ±L bounds the magnitude entering W_o, which prevents the
+        # large-mass "massive activation" outliers that destabilize bf16
+        # training at depth. None (default) disables it entirely so existing
+        # checkpoints keep identical behaviour.
+        if activation_clamp is not None and activation_clamp <= 0:
+            raise ValueError(
+                f"activation_clamp must be positive when set, received {activation_clamp}"
+            )
+        self.activation_clamp = activation_clamp
         self.in_features = in_features
         self.hidden_features = hidden_features
         self.out_features = out_features or in_features
 
         self.gate = nn.Linear(in_features, hidden_features * 2, bias=bias)
         self.proj = nn.Linear(hidden_features, self.out_features, bias=bias)
+
+    def _clamp(self, hidden: Tensor) -> Tensor:
+        """Apply the optional Gemma-2-style activation clamp (see __init__).
+
+        torch.clamp keeps gradient flow outside the clamp range only through
+        the clamped value (gradient is zeroed beyond the limit), which is the
+        intended behaviour: outlier activations stop contributing to the loss
+        instead of blowing it up.
+        """
+        if self.activation_clamp is None:
+            return hidden
+        return torch.clamp(hidden, -self.activation_clamp, self.activation_clamp)
 
     def forward(self, x: Tensor, active_hidden_size: int | None = None) -> Tensor:
         if x.shape[-1] != self.in_features:
@@ -112,7 +139,7 @@ class SwiGLU(nn.Module):
         if active_hidden_size is None or active_hidden_size == self.hidden_features:
             gate_out, value = self.gate(x).chunk(2, dim=-1)  # gate/value split per GLU family.
             activated = _swish(gate_out)
-            gated = activated * value
+            gated = self._clamp(activated * value)
             return self.proj(gated)
 
         if (
@@ -135,5 +162,5 @@ class SwiGLU(nn.Module):
         gate_out = F.linear(x, self.gate.weight[:active_hidden_size], gate_bias)
         value = F.linear(x, self.gate.weight[value_start:value_end], value_bias)
         activated = _swish(gate_out)
-        gated = activated * value
+        gated = self._clamp(activated * value)
         return F.linear(gated, self.proj.weight[:, :active_hidden_size], self.proj.bias)
