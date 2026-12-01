@@ -90,6 +90,24 @@ def generate_report(
         report_path = output_path
         report_path.parent.mkdir(parents=True, exist_ok=True)
     else:
+        # MERGE NOTE: both branches fixed the same IndentationError here (the
+        # un-indented `else:` body in `generate_report`, see HyperReadme.md).
+        # This comment block (from fix/repo-review-issues) was kept because it
+        # describes the failure mode in more detail; the HEAD branch carried the
+        # identical code fix.
+        #
+        # FIX (IndentationError): the three lines below were previously at the
+        # same indentation level as the surrounding `if/else`, so the `else:`
+        # branch had an empty body and the module failed to parse
+        # ("expected an indented block after 'else' statement", reported at
+        # line 79). Python requires the body of an `else:` clause to be
+        # indented; because this module failed to compile, ANY import of it
+        # (e.g. `from modern_llm.report import generate_report` inside
+        # scripts/generate_report.py) crashed with an IndentationError, which
+        # made report generation impossible for the whole pipeline. The three
+        # lines belong to the no-explicit-path branch: derive the report
+        # location from `output_dir` (defaulting to ./report) and build the
+        # filename from the run name.
         output_dir = output_dir or Path("report")
         output_dir.mkdir(parents=True, exist_ok=True)
         report_path = output_dir / f"{config.run_name}_report.md"
