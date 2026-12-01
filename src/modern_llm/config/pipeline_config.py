@@ -15,6 +15,7 @@ argument in the same function was also aligned.
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, List, Optional
@@ -52,6 +53,32 @@ class PipelineConfig:
     gqa_groups: Optional[int] = 2
     use_qk_norm: bool = False
     use_moe: bool = False
+    # --- architecture-upgrade knobs (see model_config.py for the full
+    # paper-grounded rationale; all default OFF/None so existing JSON configs
+    # and checkpoints are unaffected) ---
+    # Gemma 2 final-logit soft-capping (logits = cap*tanh(logits/cap)).
+    logit_softcapping: Optional[float] = None
+    # Hard clamp ±limit on the SwiGLU hidden activation (Gemma 2 / Ripple FFN
+    # activation clipping).
+    ffn_activation_clamp: Optional[float] = None
+    # Pre+post (sandwich) RMSNorm: normalize sublayer outputs before the
+    # residual add (Gemma 2 / Chameleon; Ripple v1.2 pre+post norm).
+    sandwich_norm: bool = False
+    # Head-wise sigmoid gate on the attention output (Qiu et al., NeurIPS 2025
+    # Best Paper, arXiv:2505.06708; used in Qwen3-Next, Ripple v1.3).
+    use_gated_attention: bool = False
+    # Value-residual learning across attention layers (Zhou et al., 2024
+    # "ResFormer", arXiv:2410.17897; Ripple v1.6).
+    use_value_residuals: bool = False
+    # Layer indices where RoPE is dropped (NoPE, Kazemnejad et al. 2023;
+    # Ripple v1.5 global NoPE). None = RoPE on every layer.
+    nope_layers: Optional[List[int]] = None
+    # Sliding-window attention (Beltagy et al. 2020; Gemma 3 local:global
+    # interleave). sliding_window = window size in key positions; None = full
+    # attention everywhere.
+    sliding_window: Optional[int] = None
+    # Which layers use the sliding window (None + window set = all layers local).
+    sliding_window_layers: Optional[List[int]] = None
     scale_embeddings: bool = False
     residual_init_scale: bool = True
     z_loss_coef: float = 0.0
@@ -124,17 +151,21 @@ class PipelineConfig:
     verifier_batch_size: int = 32
     verifier_micro_batch_size: int = 4
 
-    # Paths
-    # NOTE: the import timestamp intentionally makes every run's output_dir and
-    # run_name unique so parallel runs never overwrite each other's checkpoints.
-    from datetime import datetime
-    now = datetime.now()
-    now = str(now).replace(" ", "")
-    now = str(now).replace(":", "")
-
-    output_dir: str = "experiments/runs/" + now
-    run_name: str = "modern-llm-pipeline1" + now + str(d_model) + str(n_layers) + str(n_heads)
-    tokenizer_name: str = "Xenova/text-embedding-ada-002"
+    # Paths. Defaults are stamped per-instance in __post_init__ (timestamp +
+    # the actual architecture dims) so two PipelineConfigs created in the same
+    # process never collide, and run names reflect the real model shape.
+    # MERGE NOTE: fix/training-correctness's __post_init__ stamping wins here
+    # over the old class-body `from datetime import datetime` hack, which ran
+    # ONCE at import time (so two configs created in the same process still
+    # collided) and leaked a `now` variable into the dataclass namespace.
+    output_dir: str = "experiments/runs"
+    run_name: str = "modern-llm-pipeline1"
+    # GPT-2 BPE tokenizer; matches the default vocab_size=50257. Override with
+    # a local tokenizer dir (e.g. "tokenizers/cl_small_bpe_16k") in JSON configs.
+    # MERGE NOTE: the previous default "Xenova/text-embedding-ada-002" was an
+    # EMBEDDINGS model with no chat/BPE semantics and cannot tokenize for a
+    # 50257-vocab LM head, so it is replaced by "gpt2" which matches vocab_size.
+    tokenizer_name: str = "gpt2"
 
     # Misc
     seed: int = 42
@@ -149,6 +180,17 @@ class PipelineConfig:
             self.quantization = QuantizationConfig.from_dict(self.quantization)
         if self.use_matformer and self.quantization is not None and self.quantization.enabled:
             raise ValueError("MatFormer is not compatible with quantization in this patch")
+        # Stamp default run name/output dir with instance-specific values.
+        # Explicitly provided names (e.g. from JSON configs or CLI overrides)
+        # are left untouched so resume flows keep working.
+        if self.run_name == "modern-llm-pipeline1":
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            self.run_name = (
+                f"{self.run_name}-{timestamp}"
+                f"-d{self.d_model}-l{self.n_layers}-h{self.n_heads}"
+            )
+        if self.output_dir == "experiments/runs":
+            self.output_dir = f"experiments/runs/{self.run_name}"
 
     def get_model_config(self) -> ModernLLMConfig:
         """Build ModernLLMConfig from pipeline settings."""
@@ -176,6 +218,17 @@ class PipelineConfig:
             use_qk_norm=self.use_qk_norm,
             use_moe=self.use_moe,
             moe_config=moe_config,
+            # --- architecture-upgrade passthrough (see the field comments on
+            # PipelineConfig above for citations; ModernLLMConfig validates
+            # these and raises before any training starts) ---
+            logit_softcapping=self.logit_softcapping,
+            ffn_activation_clamp=self.ffn_activation_clamp,
+            sandwich_norm=self.sandwich_norm,
+            use_gated_attention=self.use_gated_attention,
+            use_value_residuals=self.use_value_residuals,
+            nope_layers=self.nope_layers,
+            sliding_window=self.sliding_window,
+            sliding_window_layers=self.sliding_window_layers,
             scale_embeddings=self.scale_embeddings,
             residual_init_scale=self.residual_init_scale,
             z_loss_coef=self.z_loss_coef,
@@ -372,21 +425,22 @@ def gpu_full_config() -> PipelineConfig:
 
     Optimized for quality with diverse data:
     - Wikipedia + OpenWebText + WikiText-103 for factual/general knowledge
-    - TinyStories downsampled (100K samples) to avoid story-mode collapse
-    - 80K pretrain steps for thorough training
+    - TinyStories capped to 100K samples via the `name:count` dataset-spec
+      syntax to avoid story-mode collapse
+    - 120K pretrain steps for thorough training
     - Multiple SFT datasets for diverse instruction following
 
     Estimated time on H100:
-    - Pretrain: 80K steps * 1.5s = 33h
-    - SFT: 10K steps = 5h
-    - DPO: 3K steps = 2h
-    - Verifier: 3K steps = 2h
-    - Total: ~42h (under 48h limit)
+    - Pretrain: 120K steps * 1.5s = 50h
+    - SFT: 30K steps = 8h
+    - DPO: 1K steps = 1h
+    - Verifier: 1K steps = 1h
     """
-    # FIX (review): this used to print a leftover debug string
-    # ("spdaopsaodpsaod...") on every instantiation of the "gpu" preset. The
-    # print is kept (runtime observability) but now reports what the preset is
-    # actually configured with, so it is useful instead of noise.
+    # MERGE NOTE: kept from fix/merge-review-fixes — this preset used to print
+    # a leftover debug string ("spdaopsaodpsaod...") on every instantiation of
+    # the "gpu" preset. The print statement is preserved (runtime
+    # observability) but now reports what the preset is actually configured
+    # with, and the step counts below match the real 120K-step config.
     print(
         "[pipeline] gpu_full_config preset: d_model=512, n_layers=10, "
         "pretrain_max_steps=120000, global pretrain batch=64 on a diverse "
@@ -406,8 +460,8 @@ def gpu_full_config() -> PipelineConfig:
             "openwebtext",
             "wikipedia",
             "EleutherAI/fineweb-edu-dedup-10b",
-           # "HuggingFaceTB/smollm-corpus"
-            "roneneldan/TinyStories",  # Downsample to 100K
+            # "HuggingFaceTB/smollm-corpus",
+            "roneneldan/TinyStories:100000",  # Downsample to 100K
         ],
         pretrain_max_steps=120000,
         pretrain_batch_size=64,
@@ -419,14 +473,15 @@ def gpu_full_config() -> PipelineConfig:
         verifier_batch_size=64,
         verifier_micro_batch_size=16,
         sft_max_steps=30000,
-        sft_datasets=["QuixiAI/dolphin",
+        sft_datasets=[
+            "QuixiAI/dolphin",
             "tatsu-lab/alpaca",
             "databricks/databricks-dolly-15k",
             "Open-Orca/OpenOrca",  # Sample 50K from larger dataset
         ],
         dpo_max_steps=1000,
         verifier_max_steps=1000,
-        eval_every=10000,  # Eval only 4 times during 80K pretrain (was 2000)
+        eval_every=10000,
         save_every=10000,
     )
 
