@@ -83,10 +83,19 @@ class DecoderBlock(nn.Module):
                 bias=config.lfm2_conv_bias,
             )
         else:
+            # IMPROVEMENT (per-layer NoPE, Kazemnejad et al. 2023 + Ripple v1.5):
+            # layers listed in config.nope_layers drop RoPE entirely and rely on
+            # causal masking for position. In ResFormer/Ripple-style stacks a
+            # mix of RoPE and NoPE layers improves length generalization while
+            # keeping the strong local inductive bias where RoPE is kept.
+            layer_uses_rope = config.use_rope and not (
+                config.nope_layers is not None
+                and layer_index in config.nope_layers
+            )
             attn_config = AttentionConfig(
                 d_model=config.d_model,
                 n_heads=config.n_heads,
-                use_rope=config.use_rope,
+                use_rope=layer_uses_rope,
                 rope_theta=config.rope_theta,
                 rope_scaling=config.rope_scaling,
                 rope_pairing=config.rope_pairing,
@@ -97,17 +106,44 @@ class DecoderBlock(nn.Module):
                 use_qk_norm=config.use_qk_norm,
                 qk_norm_eps=config.rmsnorm_eps,
                 dropout=config.dropout,
+                # IMPROVEMENT: forward the new opt-in attention knobs (gated
+                # attention + value residuals) so a single ModernLLMConfig
+                # configures the whole stack.
+                use_output_gate=config.use_gated_attention,
+                use_value_residuals=config.use_value_residuals,
             )
             self.attn = MultiHeadAttention(attn_config)
         self.attn_norm = RMSNorm(config.d_model, config.rmsnorm_eps)
         self.ffn_norm = RMSNorm(config.d_model, config.rmsnorm_eps)
+        # IMPROVEMENT (pre+post / "sandwich" norm, Gemma 2 & Chameleon; Ripple
+        # v1.2 switched from post-norm to pre+post norm): optional extra RMSNorm
+        # applied to each sublayer's OUTPUT before the residual add. Pure
+        # pre-norm lets the residual stream magnitude grow unbounded with depth
+        # (each sublayer adds un-normalized output); the post-norm bounds that
+        # growth and measurably stabilizes training. Norms are created lazily as
+        # identity-free: when sandwich_norm is off these stay None and forward
+        # takes the exact legacy path, so checkpoints are unaffected.
+        self.sandwich_norm = config.sandwich_norm
+        if self.sandwich_norm:
+            self.attn_post_norm = RMSNorm(config.d_model, config.rmsnorm_eps)
+            self.ffn_post_norm = RMSNorm(config.d_model, config.rmsnorm_eps)
+        else:
+            self.attn_post_norm = None
+            self.ffn_post_norm = None
         hidden = config.ffn_hidden_size
         if self.uses_lfm2:
             self.ffn = LFM2MLP(config.d_model, hidden)
         elif config.use_moe and config.moe_config is not None:
             self.ffn = MixtureOfExperts(config.d_model, config.moe_config)
         else:
-            self.ffn = SwiGLU(config.d_model, hidden, out_features=config.d_model)
+            # IMPROVEMENT: forward the optional FFN activation clamp (Gemma 2
+            # activation capping / Ripple FFN clipping) into the SwiGLU block.
+            self.ffn = SwiGLU(
+                config.d_model,
+                hidden,
+                out_features=config.d_model,
+                activation_clamp=config.ffn_activation_clamp,
+            )
         self.dropout = nn.Dropout(config.dropout)
 
     def forward(
@@ -116,14 +152,40 @@ class DecoderBlock(nn.Module):
         attention_mask: Optional[Tensor] = None,
         padding_mask: Optional[Tensor] = None,
         matformer_hidden_size: Optional[int] = None,
-    ) -> Tensor:
+        prev_values: Optional[Tensor] = None,
+        return_values: bool = False,
+    ):
         attn_input = self.attn_norm(hidden_states)
+        values_out = None
         if self.uses_gated_deltanet:
             attn_output = self.gated_deltanet(attn_input, padding_mask=padding_mask)
         elif self.uses_lfm2_short_conv:
             attn_output = self.conv(attn_input, padding_mask=padding_mask)
         else:
-            attn_output = self.attn(attn_input, attention_mask=attention_mask)
+            # IMPROVEMENT (value residuals): request this layer's post-mix
+            # values whenever the model threads value residuals, so the NEXT
+            # attention layer can mix them in (ResFormer, Zhou et al. 2024).
+            # NOTE the return shape differs (tuple vs tensor), so the call is
+            # branched explicitly instead of blindly unpacking a 1-tuple.
+            if return_values:
+                attn_output, values_out = self.attn(
+                    attn_input,
+                    attention_mask=attention_mask,
+                    prev_values=prev_values,
+                    return_values=True,
+                )
+            else:
+                attn_output = self.attn(
+                    attn_input,
+                    attention_mask=attention_mask,
+                    prev_values=prev_values,
+                    return_values=False,
+                )
+        # IMPROVEMENT (pre+post / sandwich norm): normalize the attention output
+        # before the residual add (Gemma 2 / Chameleon; Ripple v1.2). Kept as an
+        # explicit None check so the default path is byte-identical to before.
+        if self.attn_post_norm is not None:
+            attn_output = self.attn_post_norm(attn_output)
         hidden_states = hidden_states + self.dropout(attn_output)
 
         ffn_input = self.ffn_norm(hidden_states)
@@ -133,7 +195,17 @@ class DecoderBlock(nn.Module):
             if matformer_hidden_size is not None:
                 raise ValueError("MatFormer FFN slicing requires a SwiGLU feedforward block")
             ffn_output = self.ffn(ffn_input)
+        # IMPROVEMENT (pre+post / sandwich norm): same normalization for the FFN
+        # sublayer output as for the attention sublayer above.
+        if self.ffn_post_norm is not None:
+            ffn_output = self.ffn_post_norm(ffn_output)
         hidden_states = hidden_states + self.dropout(ffn_output)
+        # values_out is None unless this is an attention block AND
+        # return_values was requested; non-attention mixers contribute nothing
+        # to the value-residual chain (next attention layer simply uses its own
+        # values, which matches ResFormer's attention-only design).
+        if return_values:
+            return hidden_states, values_out
         return hidden_states
 
 
@@ -163,6 +235,17 @@ class ModernDecoderLM(nn.Module):
         if config.tie_embeddings:
             self.lm_head.weight = self.token_embed.weight
         self.apply(self._init_weights)
+        # IMPROVEMENT (gated attention): `self.apply(_init_weights)` re-initializes
+        # EVERY nn.Linear with the model's normal(0.02) scheme, which would
+        # overwrite the intentional zero init of the attention output-gate
+        # weights. The gates are re-zeroed after the global init so that the
+        # documented "all heads start at gate = sigmoid(0) = 0.5" behaviour
+        # actually holds at model construction time.
+        if config.use_gated_attention:
+            for block in self.blocks:
+                gate_proj = getattr(getattr(block, "attn", None), "gate_proj", None)
+                if isinstance(gate_proj, nn.Linear):
+                    nn.init.zeros_(gate_proj.weight)
         if config.residual_init_scale:
             self._apply_residual_init_scale()
 
@@ -225,21 +308,92 @@ class ModernDecoderLM(nn.Module):
         hidden_states = self.dropout(hidden_states)
 
         padding_mask = attention_mask.to(dtype=hidden_states.dtype)
-        attention_bias = self._build_attention_bias(attention_mask, hidden_states.dtype)
-        if matformer_plan is None:
-            for block in self.blocks:
-                hidden_states = block(hidden_states, attention_bias, padding_mask=padding_mask)
+        # IMPROVEMENT (sliding-window attention, Beltagy et al. 2020 / Gemma 3
+        # local-global interleave / Ripple SWA tuning): when a sliding window is
+        # configured, local layers get a WINDOWED causal bias (keys further than
+        # `window` positions back are masked) while the remaining layers keep
+        # full causal attention. Both biases are built ONCE here — identical for
+        # every layer with the same windowing — instead of per layer, so the
+        # extra memory is a single (1, 1, S, S) tensor like the plain path.
+        full_bias = self._build_attention_bias(attention_mask, hidden_states.dtype)
+        if self.config.sliding_window is not None:
+            window_bias = self._build_attention_bias(
+                attention_mask, hidden_states.dtype, window=self.config.sliding_window
+            )
         else:
-            for block, active_hidden_size in zip(self.blocks, matformer_plan):
-                hidden_states = block(
-                    hidden_states,
-                    attention_bias,
-                    padding_mask=padding_mask,
-                    matformer_hidden_size=active_hidden_size,
-                )
+            window_bias = None
+        swa_layers = (
+            set(self.config.sliding_window_layers)
+            if self.config.sliding_window_layers is not None
+            else None
+        )
+
+        # IMPROVEMENT (value residuals, Zhou et al. 2024): when enabled, the
+        # model threads each attention layer's post-mix values into the next
+        # attention layer, giving deep layers a direct path to shallow-layer
+        # value information and mitigating attention concentration. Threaded as
+        # explicit function arguments (not module state) so it stays compatible
+        # with DDP and torch.compile.
+        use_value_residuals = self.config.use_value_residuals
+        prev_values = None
+
+        if matformer_plan is None:
+            for i, block in enumerate(self.blocks):
+                # Per-layer mask selection: a layer is LOCAL when a window is
+                # configured AND (no explicit layer list given -> all layers are
+                # local) OR the layer index appears in sliding_window_layers.
+                layer_bias = full_bias
+                if window_bias is not None:
+                    if swa_layers is None or i in swa_layers:
+                        layer_bias = window_bias
+                if use_value_residuals:
+                    hidden_states, prev_values = block(
+                        hidden_states,
+                        layer_bias,
+                        padding_mask=padding_mask,
+                        prev_values=prev_values,
+                        return_values=True,
+                    )
+                else:
+                    hidden_states = block(hidden_states, layer_bias, padding_mask=padding_mask)
+        else:
+            for i, (block, active_hidden_size) in enumerate(zip(self.blocks, matformer_plan)):
+                layer_bias = full_bias
+                if window_bias is not None:
+                    if swa_layers is None or i in swa_layers:
+                        layer_bias = window_bias
+                if use_value_residuals:
+                    hidden_states, prev_values = block(
+                        hidden_states,
+                        layer_bias,
+                        padding_mask=padding_mask,
+                        matformer_hidden_size=active_hidden_size,
+                        prev_values=prev_values,
+                        return_values=True,
+                    )
+                else:
+                    hidden_states = block(
+                        hidden_states,
+                        layer_bias,
+                        padding_mask=padding_mask,
+                        matformer_hidden_size=active_hidden_size,
+                    )
 
         hidden_states = self.final_norm(hidden_states)
         logits = self.lm_head(hidden_states)
+
+        # IMPROVEMENT (final logit soft-capping, Gemma 2 §3.2 / arXiv:2408.00118;
+        # requested via config.logit_softcapping): squash logits with
+        #   logits = cap * tanh(logits / cap)
+        # so |logit| < cap stays in a smooth, differentiable envelope instead of
+        # being hard-clipped. This bounds logit magnitude in bf16 (preventing
+        # inf/NaN in the cross-entropy log-partition) and softens overconfident
+        # distributions. NOTE this applies to the RETURNED logits too, so any
+        # downstream consumer (sampling, eval) sees the capped distribution
+        # exactly like Gemma 2's implementation. None = disabled, raw logits.
+        if self.config.logit_softcapping is not None:
+            cap = self.config.logit_softcapping
+            logits = cap * torch.tanh(logits / cap)
 
         loss = None
         if labels is not None:
@@ -312,11 +466,42 @@ class ModernDecoderLM(nn.Module):
             raise ValueError("matformer_granularity must be one of matformer_granularities")
         return value
 
-    def _build_attention_bias(self, attention_mask: Tensor, dtype: torch.dtype) -> Tensor:
+    def _build_attention_bias(
+        self,
+        attention_mask: Tensor,
+        dtype: torch.dtype,
+        window: Optional[int] = None,
+    ) -> Tensor:
+        """Build the additive causal (+padding, +optional sliding-window) bias.
+
+        Args:
+            attention_mask: (B, S) padding mask, 1 = real token.
+            dtype: dtype for the returned bias.
+            window: when set, keys further than `window` positions back of the
+                query are masked (sliding-window attention, Beltagy et al. 2020;
+                Gemma 3 local layers). Causality and padding are still enforced,
+                so this is a strict subset of the full causal pattern.
+        Post:
+            - returns a (B, 1, S, S) additive bias ready for softmax/SDPA.
+        """
         batch_size, seq_len = attention_mask.shape
         device = attention_mask.device
         neg_inf = torch.finfo(dtype).min
         causal_mask = torch.zeros(seq_len, seq_len, device=device, dtype=dtype)
+        # IMPROVEMENT (sliding window): keys j are additionally masked when
+        # j <= i - window ("too far back"), i.e. allowed keys satisfy
+        # i - window < j <= i. The sink columns prepended by MultiHeadAttention
+        # are handled separately there (zero bias => always visible), matching
+        # StreamingLLM's "sinks are always attendable" behaviour.
+        if window is not None:
+            # Mask keys too far BACK: j <= i - window lives on/below the -window
+            # subdiagonal, so torch.tril (not triu) marks exactly those cells
+            # while leaving the causal band untouched.
+            too_far = torch.tril(
+                torch.ones(seq_len, seq_len, device=device, dtype=torch.bool),
+                diagonal=-window,
+            )
+            causal_mask = causal_mask.masked_fill(too_far, neg_inf)
         causal_mask = causal_mask.masked_fill(
             torch.triu(torch.ones(seq_len, seq_len, device=device, dtype=torch.bool), diagonal=1),
             neg_inf,
