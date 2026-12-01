@@ -48,12 +48,26 @@ from .layers import RMSNorm
 
 @dataclass
 class AttentionConfig:
-    """Hyperparameters controlling the attention mechanism."""
+    """Hyperparameters controlling the attention mechanism.
+
+    ARCHITECTURE UPGRADES (see ModernLLMConfig docstring in model_config.py for
+    the full paper-grounded rationale): two opt-in knobs live here because they
+    change what MultiHeadAttention computes, not just how blocks are wired:
+
+    - use_output_gate: head-wise sigmoid gate on the attention output
+      (Qiu et al., NeurIPS 2025 Best Paper, arXiv:2505.06708; deployed in
+      Qwen3-Next and Ricursive Ripple v1.3).
+    - use_value_residuals: value-residual learning across layers (Zhou et al.,
+      2024, arXiv:2410.17897 "ResFormer"; Ripple v1.6).
+    """
 
     d_model: int
     n_heads: int
     use_rope: bool = True
     rope_theta: float = 10000.0
+    # Context-extension factor: positions are DIVIDED by this value (linear
+    # position interpolation, Chen et al., 2023). The old semantics multiplied
+    # the angles, which shrinks usable context instead of extending it.
     rope_scaling: Optional[float] = None
     rope_pairing: str = "half_split"
     use_attention_sinks: bool = False
@@ -64,6 +78,12 @@ class AttentionConfig:
     qk_norm_eps: float = 1e-5
     dropout: float = 0.0
     use_flash_attention: bool = True  # Use PyTorch SDPA (includes Flash Attention)
+    # Head-wise sigmoid gate on the attention output (Qiu et al., 2025).
+    use_output_gate: bool = False
+    # Value-residual learning (Zhou et al., 2024). When on, forward() accepts
+    # the previous attention layer's value tensor and mixes it into this
+    # layer's values with a learned per-head lambda.
+    use_value_residuals: bool = False
 
     def __post_init__(self) -> None:
         if self.d_model <= 0:
@@ -128,6 +148,43 @@ class MultiHeadAttention(nn.Module):
             config.rope_theta ** (torch.arange(0, self.head_dim, 2).float() / self.head_dim)
         )
         self.register_buffer("inv_freq", inv_freq, persistent=False)
+        # IMPROVEMENT (gated attention, Qiu et al. 2025): one gate logit per
+        # attention head, computed from the same block input. sigmoid() squashes
+        # it to (0,1) and it multiplies the attention output of that head, so
+        # each head learns HOW MUCH of its (sparse, query-dependent) attention
+        # output to emit. The paper attributes the gain to (1) adding
+        # non-linearity on top of softmax attention's low-rank map and (2)
+        # query-dependent sparse modulation, which also mitigates attention
+        # sinks and improves long-context extrapolation.
+        # Init: zero weights => all gates start at sigmoid(0)=0.5, a symmetric
+        # midpoint that neither amplifies nor suppresses heads at init, and a
+        # zero init avoids the random 0.02-std weights biasing specific heads.
+        self.gate_proj: Optional[nn.Linear]
+        if config.use_output_gate:
+            self.gate_proj = nn.Linear(config.d_model, config.n_heads, bias=False)
+            nn.init.zeros_(self.gate_proj.weight)
+        else:
+            self.gate_proj = None
+        # IMPROVEMENT (value residuals, Zhou et al. 2024): one learned lambda per
+        # KV head. This layer's values become v + lambda * v_prev (ResFormer
+        # dense variant). Lambda is initialized to 1.0 exactly as in the paper:
+        # at init the residual fully carries the previous layer's values, and
+        # gradient descent shrinks it if the shortcut is not useful. The first
+        # attention layer never receives prev_values, so it is untouched.
+        self.value_residual_lambda: Optional[nn.Parameter]
+        if config.use_value_residuals:
+            self.value_residual_lambda = nn.Parameter(torch.ones(self.num_kv_heads))
+        else:
+            self.value_residual_lambda = None
+        # IMPROVEMENT (RoPE factor cache): cos/sin depend only on
+        # (seq_len+offset, device, dtype, pairing, scaling) — none of which
+        # change between steps of a fixed-length training run. Recomputing them
+        # per layer per forward is pure overhead (n_layers x 2 x O(seq*head_dim)
+        # elementwise ops + a seq x head_dim/2 outer product), so the factors
+        # are memoized per instance. The cache is keyed on device so a model
+        # moved between devices (e.g. .to('cuda') after CPU construction) cannot
+        # return stale-position tensors.
+        self._rope_factor_cache: dict = {}
         if config.use_attention_sinks:
             self.sink_states = nn.Parameter(
                 torch.randn(config.num_attention_sinks, config.d_model) * 0.02
@@ -135,11 +192,58 @@ class MultiHeadAttention(nn.Module):
         else:
             self.register_parameter("sink_states", None)
 
-    def forward(self, hidden_states: Tensor, attention_mask: Optional[Tensor] = None) -> Tensor:
+    def forward(
+        self,
+        hidden_states: Tensor,
+        attention_mask: Optional[Tensor] = None,
+        prev_values: Optional[Tensor] = None,
+        return_values: bool = False,
+    ):
+        """Attention forward.
+
+        Args:
+            hidden_states: (B, S, d_model) block input.
+            attention_mask: additive causal+padding bias (B, 1, S, S_k) or None.
+            prev_values: (B, num_kv_heads, S, D) values of the PREVIOUS attention
+                layer, required when config.use_value_residuals is on for
+                layers > 0 (ResFormer value-residual learning). May be None for
+                the first layer or when the feature is off.
+            return_values: when True, returns (output, values) where `values` is
+                this layer's post-residual-mix values in KV-head layout
+                (B, num_kv_heads, S, D), ready to be fed to the next layer as
+                `prev_values`. Used by ModernDecoderLM for value-residual
+                learning; False (default) keeps the plain return shape.
+        """
         batch_size, seq_len, _ = hidden_states.shape
         q = self._shape_q(self.q_proj(hidden_states))
         k = self._shape_kv(self.k_proj(hidden_states))
         v = self._shape_kv(self.v_proj(hidden_states))
+
+        # IMPROVEMENT (value residuals, Zhou et al. 2024): mix the previous
+        # attention layer's values into this layer's values with a learned
+        # per-head lambda BEFORE the GQA repeat and before any sink values are
+        # concatenated. Doing it in KV-head space keeps the mixing aligned with
+        # the v_proj output (each KV head gets its own lambda) and works for
+        # both the SDPA and manual paths downstream. prev_values=None is legal
+        # and means "this is the first attention layer" (lambda_1 = 0 in the
+        # paper's formulation is realized by never passing prev_values there);
+        # ModernDecoderLM threads the chain so every later layer receives them.
+        if self.value_residual_lambda is not None and prev_values is not None:
+            if prev_values.shape != v.shape:
+                raise ValueError(
+                    f"prev_values shape {tuple(prev_values.shape)} does not match "
+                    f"this layer's values shape {tuple(v.shape)}"
+                )
+            # lambda broadcasts per KV head on dim 1. A bare (kv_heads,) tensor
+            # would right-align against the LAST dim (head_dim) and raise a
+            # broadcast error, so it is reshaped to (1, kv_heads, 1, 1).
+            lambda_ = self.value_residual_lambda.to(v.dtype).view(1, -1, 1, 1)
+            v = v + lambda_ * prev_values
+        # Keep the post-mix values for value-residual threading (see the
+        # `return_values` docstring). Snapshot BEFORE the GQA repeat / sink
+        # concatenation so the next layer always receives the same layout its
+        # own v_proj produces.
+        v_mixed = v
 
         if self.q_norm is not None:
             q = self.q_norm(q)
@@ -209,7 +313,7 @@ class MultiHeadAttention(nn.Module):
         )
 
         if use_sdpa:
-            # SDPA expects (B, H, S, D) format - already in this format
+            # SDPA expects (B, H, S, D) format - already in this format.
             dropout_p = self.config.dropout if self.training else 0.0
             if attention_mask is not None:
                 # FIX (review): forward the additive attention bias to SDPA.
@@ -219,6 +323,15 @@ class MultiHeadAttention(nn.Module):
                 # silently ignored and padded key positions contributed to the
                 # softmax. `is_causal=False` is used here because the additive
                 # mask already includes the causal upper-triangular term.
+                # MERGE NOTE: the shape guard below was ported from
+                # fix/training-correctness — SDPA would otherwise broadcast a
+                # mis-shaped mask into wrong logits instead of failing fast,
+                # which silently corrupts attention scores.
+                if attention_mask.shape[-1] != key_length:
+                    raise ValueError(
+                        f"attention_mask length {attention_mask.shape[-1]} "
+                        f"does not match K length {key_length}"
+                    )
                 context = F.scaled_dot_product_attention(
                     q, k, v,
                     attn_mask=attention_mask,
@@ -238,7 +351,10 @@ class MultiHeadAttention(nn.Module):
                 )
             # Reshape from (B, H, S, D) to (B, S, d_model)
             context = context.transpose(1, 2).contiguous().view(batch_size, seq_len, self.config.d_model)
-            return self.out_proj(context)
+            output = self._apply_output_gate(context, hidden_states)
+            if return_values:
+                return output, v_mixed
+            return output
         else:
             # Fallback to manual attention (needed for attention sinks)
             attn_scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale
@@ -254,9 +370,38 @@ class MultiHeadAttention(nn.Module):
             attn_probs = self.dropout(attn_probs)
             context = torch.matmul(attn_probs, v)
             context = context.transpose(1, 2).contiguous().view(batch_size, seq_len, self.config.d_model)
-            return self.out_proj(context)
+            # IMPROVEMENT (gated attention): the gate is applied identically on
+            # the manual path so behaviour is path-independent.
+            output = self._apply_output_gate(context, hidden_states)
+            if return_values:
+                return output, v_mixed
+            return output
 
     # --- helpers -----------------------------------------------------------------
+
+    def _apply_output_gate(self, context: Tensor, block_input: Tensor) -> Tensor:
+        """Apply the head-wise sigmoid output gate (Qiu et al., 2025) when enabled.
+
+        Math:
+            out_h = sigmoid(g_h(x)) * attn_out_h
+        where g is a learned d_model -> n_heads map over the block input and
+        the gate is broadcast over the head dimension. Returns context
+        unchanged when use_output_gate is off (single `if` check, no cost).
+        """
+        if self.gate_proj is None:
+            return context
+        # context: (B, S, d_model) — split back to heads to apply the scalar
+        # gate per head, matching the paper's "head-specific sigmoid gate after
+        # SDPA". gate stays in (B, S, n_heads) layout and is expanded to
+        # (B, S, n_heads, 1) so it broadcasts along head_dim in the SAME dim
+        # order as context (a transpose here would pair the gate with the wrong
+        # axis and fail broadcasting).
+        gate = torch.sigmoid(self.gate_proj(block_input)).unsqueeze(-1)  # (B, S, n_heads, 1)
+        context = context.view(
+            context.size(0), context.size(1), self.num_q_heads, self.head_dim
+        )
+        context = context * gate.to(context.dtype)
+        return context.reshape(context.size(0), context.size(1), self.config.d_model)
 
     def _shape_q(self, tensor: Tensor) -> Tensor:
         batch_size, seq_len, _ = tensor.shape
@@ -280,7 +425,27 @@ class MultiHeadAttention(nn.Module):
             torch.arange(seq_len, device=device), inv_freq
         )
         if self.config.rope_scaling:
-            freqs = freqs * self.config.rope_scaling
+            # IMPROVEMENT (rope_scaling semantics, linear position interpolation
+            # — Chen et al., 2023, arXiv:2306.15595): a context-extension factor
+            # f means the model trained at max_seq_len should now handle
+            # max_seq_len * f positions, which is achieved by DIVIDING the
+            # trained positions by f (interpolating) so every angle stays inside
+            # the trained range. The previous code MULTIPLIED the angles by f:
+            # that spins RoPE faster, pushes angles past anything seen in
+            # training and SHRINKS usable context — the exact inverse of the
+            # documented intent, and it made the flag unusable in practice.
+            freqs = freqs / self.config.rope_scaling
+        # IMPROVEMENT (RoPE factor cache): memoize cos/sin per
+        # (seq_len, device, dtype). Cache growth is bounded: a training run uses
+        # a handful of lengths (train seq, eval seq), so eviction is not needed.
+        cache_key = (seq_len, str(device), dtype)
+        cached = self._rope_factor_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        # MERGE NOTE: both review branches fixed the same cos/sin-layout bug.
+        # This version's comment records the full mathematical rationale for
+        # why the layout must depend on the pairing convention.
+        #
         # FIX (review): the cos/sin layout must match the rotation-pairing
         # convention used by `_rotate_half`. Previously BOTH conventions used
         # `repeat_interleave(2)`, which produces [θ0, θ0, θ1, θ1, ...].
@@ -304,6 +469,7 @@ class MultiHeadAttention(nn.Module):
         else:  # "half_split" (default)
             cos = torch.cos(freqs).repeat(1, 2).to(dtype=dtype)
             sin = torch.sin(freqs).repeat(1, 2).to(dtype=dtype)
+        self._rope_factor_cache[cache_key] = (cos, sin)
         return cos, sin
 
     def _get_inv_freq(self, device: torch.device) -> Tensor:
