@@ -255,8 +255,6 @@ class PPOTrainer:
             # THIS forward (policy in training mode, or the bare model for the
             # frozen pi_old pass); the critic consumes it here.
             values = self.value_head() if self.value_head is not None else None
-        # Recompute log-probs from the (already returned) logits is avoided by
-        # capturing logits the same way the hook captures hidden states.
         logits = self._last_logits
         self._last_logits = None
         new_logprobs = token_logprobs_from_logits(
@@ -270,8 +268,12 @@ class PPOTrainer:
                     old_logprobs: Tensor, ref_logprobs: Optional[Tensor]) -> Dict[str, float]:
         """PPO update over the rollout batch (ppo_epochs passes, early stop on
         approx-KL exceeding 1.5x target — Schulman et al., 2017 §6)."""
-        response_mask = batch["response_mask"]
-        denom = response_mask.sum().clamp(min=1.0)
+        # All token-level tensors are SHIFTED: log-probs position j scores the
+        # target token at absolute position j+1, so advantages/returns must be
+        # built in (B, L-1) coordinates and the mask aligned as mask[:, 1:]
+        # (matching token_logprobs_from_logits).
+        mask = batch["response_mask"][:, 1:]
+        denom = mask.sum().clamp(min=1.0)
 
         stats = {"policy_loss": 0.0, "value_loss": 0.0, "kl": 0.0, "n_updates": 0}
         stop_early = False
@@ -282,17 +284,19 @@ class PPOTrainer:
 
             log_ratio = new_logprobs - old_logprobs
             ratio = log_ratio.exp()
-            adv = advantages * response_mask
+            adv = advantages * mask
             surr1 = ratio * adv
             surr2 = ratio.clamp(
                 1.0 - self.ppo_config.clip_epsilon, 1.0 + self.ppo_config.clip_epsilon
             ) * adv
-            policy_loss = -(torch.min(surr1, surr2) * response_mask).sum() / denom
+            policy_loss = -(torch.min(surr1, surr2) * mask).sum() / denom
 
             loss = policy_loss
             value_loss_val = 0.0
             if new_values is not None:
-                value_loss = ((new_values - returns) ** 2 * response_mask).sum() / denom
+                # Value at shifted position j predicts the return of the target
+                # token at j+1, so align V by dropping the LAST column.
+                value_loss = ((new_values[:, :-1] - returns) ** 2 * mask).sum() / denom
                 loss = loss + self.ppo_config.value_loss_coeff * value_loss
                 value_loss_val = float(value_loss.detach().item())
 
@@ -300,8 +304,8 @@ class PPOTrainer:
             if self.ppo_config.kl_coeff > 0.0 and ref_logprobs is not None:
                 log_r = new_logprobs - ref_logprobs
                 k3 = (log_r.exp() - 1.0 - log_r)  # low-variance KL estimator
-                kl_val = float(((k3 * response_mask).sum() / denom).item())
-                loss = loss + self.ppo_config.kl_coeff * ((k3 * response_mask).sum() / denom)
+                kl_val = float(((k3 * mask).sum() / denom).item())
+                loss = loss + self.ppo_config.kl_coeff * ((k3 * mask).sum() / denom)
 
             self.optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -313,7 +317,7 @@ class PPOTrainer:
             self.optimizer.step()
 
             approx_kl = float(
-                (((old_logprobs - new_logprobs.detach()) * response_mask).sum() / denom).item()
+                (((old_logprobs - new_logprobs.detach()) * mask).sum() / denom).item()
             )
             if self.ppo_config.target_kl > 0 and approx_kl > 1.5 * self.ppo_config.target_kl:
                 stop_early = True
@@ -387,7 +391,6 @@ class PPOTrainer:
         rewards_per_seq = [r.reward for r in rollouts]
         adv_rows: List[Tensor] = []
         ret_rows: List[Tensor] = []
-        mask_rows = response_mask.detach().cpu()
         value_rows = values.detach().cpu() if values is not None else None
 
         for i, r in enumerate(rollouts):
@@ -399,10 +402,13 @@ class PPOTrainer:
             v = value_rows[i, start:start + resp_len].tolist() if value_rows is not None else [0.0] * resp_len
             adv = _compute_gae(token_rewards, v, self.ppo_config.gamma, self.ppo_config.lam)
             ret = [a + vi for a, vi in zip(adv, v)]
-            full_adv = torch.zeros(response_mask.shape[1])
-            full_ret = torch.zeros(response_mask.shape[1])
-            full_adv[start:start + resp_len] = torch.tensor(adv, dtype=torch.float32)
-            full_ret[start:start + resp_len] = torch.tensor(ret, dtype=torch.float32)
+            # SHIFTED coordinates: shifted index j holds the advantage of the
+            # target token at absolute position j+1, so a response starting at
+            # absolute position `start` fills [start-1, start-1+resp_len).
+            full_adv = torch.zeros(response_mask.shape[1] - 1)
+            full_ret = torch.zeros(response_mask.shape[1] - 1)
+            full_adv[start - 1:start - 1 + resp_len] = torch.tensor(adv, dtype=torch.float32)
+            full_ret[start - 1:start - 1 + resp_len] = torch.tensor(ret, dtype=torch.float32)
             adv_rows.append(full_adv)
             ret_rows.append(full_ret)
 
@@ -410,7 +416,7 @@ class PPOTrainer:
         returns = torch.stack(ret_rows).to(self.device)
         # GRPO-style advantage standardization (Shao et al., 2024) for update
         # stability; a degenerate (all-equal) reward batch is left untouched.
-        adv_valid = advantages[response_mask.bool()]
+        adv_valid = advantages[batch["response_mask"][:, 1:].bool()]
         if adv_valid.numel() > 1 and adv_valid.std() > 1e-6:
             advantages = (advantages - adv_valid.mean()) / (adv_valid.std() + 1e-8)
 
