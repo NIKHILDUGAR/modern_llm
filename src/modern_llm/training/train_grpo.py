@@ -178,38 +178,40 @@ class GRPOTrainer:
         """One update pass under the selected algorithm's objective.
 
         adv layout: per-token advantage = group-normalized SEQUENCE advantage
-        broadcast over that sequence's response tokens (mask already zeroes
-        prompt/padding positions).
+        broadcast over that sequence's response tokens.
         """
         cfg = self.grpo_config
-        response_mask = batch["response_mask"]
-        denom = response_mask.sum().clamp(min=1.0)
+        # SHIFTED alignment: log-probs position j scores the target token at
+        # absolute position j+1, so the mask/advantage axis is mask[:, 1:]
+        # (length L-1), matching token_logprobs_from_logits.
+        mask = batch["response_mask"][:, 1:]
+        denom = mask.sum().clamp(min=1.0)
 
         new_logprobs = self._forward_logprobs(batch, grad=True)
         log_ratio = new_logprobs - old_logprobs
         ratio = log_ratio.exp()
-        adv = advantages.unsqueeze(-1).expand_as(response_mask) * response_mask
+        adv = advantages.unsqueeze(-1).expand(-1, mask.shape[1]) * mask
 
         if cfg.algorithm == "grpo":
             # GRPO: clipped surrogate on the group-normalized advantage.
             surr1 = ratio * adv
             surr2 = ratio.clamp(1.0 - cfg.clip_epsilon, 1.0 + cfg.clip_epsilon) * adv
-            policy_loss = -(torch.min(surr1, surr2) * response_mask).sum() / denom
+            policy_loss = -(torch.min(surr1, surr2) * mask).sum() / denom
         else:
             # CISPO (MiniMax-M1, arXiv:2506.13585): the CLIPPED importance
             # weight acts as a constant multiplier of the policy gradient —
             # implemented via detach() on the clip so forward value is the
             # clipped weight while the gradient flows through `ratio` alone.
             isw = ratio.clamp(1.0 - cfg.clip_epsilon, 1.0 + cfg.clip_epsilon)
-            policy_loss = -((isw.detach() * ratio) * adv * response_mask).sum() / denom
+            policy_loss = -((isw.detach() * ratio) * adv * mask).sum() / denom
 
         loss = policy_loss
         kl_val = 0.0
         if cfg.kl_coeff > 0.0 and ref_logprobs is not None:
             log_r = new_logprobs - ref_logprobs
             k3 = log_r.exp() - 1.0 - log_r
-            kl_val = float(((k3 * response_mask).sum() / denom).item())
-            loss = loss + cfg.kl_coeff * ((k3 * response_mask).sum() / denom)
+            kl_val = float(((k3 * mask).sum() / denom).item())
+            loss = loss + cfg.kl_coeff * ((k3 * mask).sum() / denom)
 
         self.optimizer.zero_grad(set_to_none=True)
         loss.backward()
@@ -217,7 +219,7 @@ class GRPOTrainer:
             clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
         self.optimizer.step()
 
-        approx_kl = float((((old_logprobs - new_logprobs.detach()) * response_mask).sum() / denom).item())
+        approx_kl = float((((old_logprobs - new_logprobs.detach()) * mask).sum() / denom).item())
         return {"policy_loss": float(policy_loss.detach().item()), "kl": kl_val + approx_kl}
 
     # ---------------------------------------------------------------- loop
