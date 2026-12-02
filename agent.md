@@ -20,6 +20,7 @@ commit as the change that caused the disagreement.
   `scripts/triple_launch*.sh`.
 - `HyperReadme.md` is the authoritative repo map. If you add, move, or change
   a module's responsibility, update the relevant section there.
+- Once a training is completed ensure to commit the final and lowest loss model to the repo with its config and logs.
 
 ## Development rules
 
