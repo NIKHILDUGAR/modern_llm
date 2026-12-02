@@ -49,8 +49,9 @@ from modern_llm.training.distributed import (
     wrap_ddp,
 )
 from modern_llm.quantization import get_quantization_payload, set_quantization_step
-from modern_llm.utils.checkpointing import save_checkpoint
+from modern_llm.utils.checkpointing import load_checkpoint, save_checkpoint
 from modern_llm.utils.logging_utils import create_logger
+from modern_llm.utils.trackers import NoOpTracker, Tracker, make_tracker
 
 
 @dataclass
@@ -71,6 +72,11 @@ class Trainer:
     scaler: Optional[GradScaler] = field(init=False, default=None)
     global_step: int = field(init=False, default=0)
     micro_step: int = field(init=False, default=0)
+    # Epoch bookkeeping for resume (dataloader position within the epoch is
+    # recovered by skipping micro-batches, see _micro_batches_to_skip).
+    epoch: int = field(init=False, default=0)
+    # Optional experiment tracker (wandb) — NoOpTracker when disabled.
+    tracker: Tracker = field(init=False, default=None)
 
     def __post_init__(self) -> None:
         # 1. Bring up DDP (no-op when WORLD_SIZE<=1) and seed per rank.
@@ -112,6 +118,26 @@ class Trainer:
         else:
             self.scaler = None
 
+        # Optional W&B tracking: one run on the main process; every other rank
+        # logs nothing (NoOpTracker) so a DDP run produces a single timeline.
+        if is_main_process() and self.config.use_wandb:
+            self.tracker = make_tracker(
+                use_wandb=True,
+                wandb_project=self.config.wandb_project,
+                run_name=self.config.run_name,
+                config={
+                    "run_name": self.config.run_name,
+                    "dataset": self.config.dataset_name,
+                    "batch_size": self.config.batch_size,
+                    "micro_batch_size": self.config.micro_batch_size,
+                    "learning_rate": self.config.learning_rate,
+                    "max_steps": self.config.max_steps,
+                    "mixed_precision": self.config.mixed_precision,
+                },
+            )
+        else:
+            self.tracker = NoOpTracker()
+
     # --------------------------------------------------------------- training
 
     def train(self) -> None:
@@ -122,12 +148,18 @@ class Trainer:
         Post:
             - checkpoints and logs emitted per configuration (rank 0 only).
         """
+        # Resume: restore model/optimizer/scheduler/RNG state and continue from
+        # the stored global_step. No-op when config.resume_from is None.
+        if self.config.resume_from is not None:
+            self._load_resume_state(self.config.resume_from)
+
         self.model.train()
         self.optimizer.zero_grad(set_to_none=True)
         accumulation_steps = self.config.gradient_accumulation_steps
         max_steps = self.config.max_steps
 
-        epoch = 0
+        epoch = self.epoch
+        micro_batches_to_skip = self._micro_batches_to_skip()
         pbar = tqdm(
             total=max_steps,
             desc="Training",
@@ -142,6 +174,11 @@ class Trainer:
                 self._set_sampler_epoch(self.train_dataloader, epoch)
 
                 for batch in self.train_dataloader:
+                    if micro_batches_to_skip > 0:
+                        # Fast-forward past the micro-batches already consumed
+                        # in this epoch before the checkpoint was written.
+                        micro_batches_to_skip -= 1
+                        continue
                     prev_step = self.global_step
                     loss = self._training_step(batch, accumulation_steps)
                     step_completed = self.global_step > prev_step
@@ -208,8 +245,11 @@ class Trainer:
                 if self.global_step >= max_steps:
                     break
                 epoch += 1
+                self.epoch = epoch
+                micro_batches_to_skip = 0
         finally:
             pbar.close()
+            self.tracker.finish()
 
         self._save_checkpoint(suffix="final")
 
@@ -359,6 +399,12 @@ class Trainer:
             return
         with self.metrics_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(metrics, sort_keys=True) + "\n")
+        # Structured record push to the optional tracker (NoOp unless wandb is
+        # enabled); step-keyed so the wandb timeline aligns with global_step.
+        # tracker can be None for test-only constructions that skip
+        # __post_init__ (see test_trainer_metrics_logging).
+        if self.tracker is not None:
+            self.tracker.log(dict(metrics), step=int(metrics.get("step", self.global_step)))
 
     def _move_batch_to_device(self, batch: Dict[str, Tensor]) -> Dict[str, Tensor]:
         return {k: v.to(self.device, non_blocking=True) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
@@ -368,6 +414,87 @@ class Trainer:
         sampler = getattr(loader, "sampler", None)
         if isinstance(sampler, DistributedSampler):
             sampler.set_epoch(epoch)
+
+    # ------------------------------------------------------------- resume
+
+    def _trainer_state_payload(self) -> Dict[str, object]:
+        """Everything needed to continue a run exactly: steps, epoch, RNG.
+
+        RNG states (torch CPU + CUDA if present) matter because dropout,
+        packing shuffles, and any sampled augmentation change the trajectory
+        after a restart if the streams are not restored.
+        """
+        state: Dict[str, object] = {
+            "global_step": self.global_step,
+            "micro_step": self.micro_step,
+            "epoch": self.epoch,
+            "torch_rng_state": torch.get_rng_state(),
+        }
+        if torch.cuda.is_available():
+            state["cuda_rng_state"] = torch.cuda.get_rng_state_all()
+        return state
+
+    def _micro_batches_to_skip(self) -> int:
+        """Micro-batches of the resumed epoch already consumed pre-checkpoint.
+
+        global_step advances once per accumulation window, so the number of
+        consumed micro-batches in the interrupted epoch is
+        (steps_done_this_epoch * accumulation_steps). We conservatively
+        approximate steps_done_this_epoch with global_step % steps_per_epoch
+        when the loader length is known; 0 otherwise (epoch-boundary resume).
+        """
+        if self.global_step == 0:
+            return 0
+        loader_len = len(getattr(self.train_dataloader, "dataset", [])) or 0
+        micro_per_step = self.config.gradient_accumulation_steps
+        if loader_len:
+            batches_per_epoch = math.ceil(loader_len / max(self.config.micro_batch_size, 1))
+            steps_per_epoch = max(batches_per_epoch // max(micro_per_step, 1), 1)
+            return (self.global_step % steps_per_epoch) * micro_per_step
+        return 0
+
+    def _load_resume_state(self, path: Path) -> None:
+        """Restore model/optimizer/scheduler/trainer state from a checkpoint.
+
+        Pre:  path exists, written by _save_checkpoint (has model_state,
+              optimizer, trainer_state with global_step).
+        Post: trainer continues from the checkpointed step; rank 0 logs the
+              restored step. Dataloader position is approximated by
+              _micro_batches_to_skip (documented approximation, not exact).
+        """
+        path = Path(path)
+        if not path.exists():
+            raise FileNotFoundError(f"resume_from checkpoint not found: {path}")
+        payload = load_checkpoint(path)
+        if "model_state" not in payload:
+            raise ValueError(f"checkpoint {path} has no model_state; cannot resume")
+
+        bare_model = unwrap_model(self.model)
+        bare_model.load_state_dict(payload["model_state"])
+        if payload.get("optimizer") is not None and self.optimizer is not None:
+            self.optimizer.load_state_dict(payload["optimizer"])
+        if self.lr_scheduler is not None and payload.get("lr_scheduler") is not None:
+            self.lr_scheduler.load_state_dict(payload["lr_scheduler"])
+
+        trainer_state = payload.get("trainer_state") or {}
+        self.global_step = int(trainer_state.get("global_step", payload.get("step", 0) or 0))
+        self.micro_step = int(trainer_state.get("micro_step", 0))
+        self.epoch = int(trainer_state.get("epoch", 0))
+        torch_rng = trainer_state.get("torch_rng_state")
+        if isinstance(torch_rng, torch.Tensor):
+            torch.set_rng_state(torch_rng.cpu().to(torch.uint8))
+        cuda_rng = trainer_state.get("cuda_rng_state")
+        if cuda_rng is not None and torch.cuda.is_available():
+            try:
+                torch.cuda.set_rng_state_all(cuda_rng)
+            except Exception as exc:  # noqa: BLE001 - RNG restore is best-effort
+                self.logger.warning("could not restore CUDA RNG state: %s", exc)
+
+        if is_main_process():
+            self.logger.info(
+                "resumed from %s at global_step=%d (epoch=%d)",
+                path, self.global_step, self.epoch,
+            )
 
     def _save_checkpoint(self, suffix: Optional[str] = None) -> None:
         # Only rank 0 writes to disk; other ranks block until it finishes
@@ -393,6 +520,14 @@ class Trainer:
             "step": self.global_step,
             "run_name": self.config.run_name,
             "config": config_dict,
+            # Full trainer state for exact resume (agent.md: every training
+            # path must be resumable from its checkpoints).
+            "trainer_state": self._trainer_state_payload(),
+            # Scheduler state rides in metadata when a scheduler is attached,
+            # so _load_resume_state can restore the LR trajectory exactly.
+            "lr_scheduler": (
+                self.lr_scheduler.state_dict() if self.lr_scheduler is not None else None
+            ),
         }
         if quantization_payload is not None:
             checkpoint_metadata["quantization"] = quantization_payload
